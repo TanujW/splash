@@ -176,6 +176,7 @@ TEST_EXECUTION_PLANS := $(ENGINE_TEST_BUILD)/execution-plans
 TEST_KERNEL_SELECTION := $(ENGINE_TEST_BUILD)/kernel-selection
 TEST_MODEL_EXECUTION_PLANS := $(ENGINE_TEST_BUILD)/model-execution-plans
 TEST_DRAFT_VOCABULARY := $(ENGINE_TEST_BUILD)/draft-vocabulary
+TEST_SPLASH_ASM := $(ENGINE_TEST_BUILD)/splash-asm
 TEST_COMMAND_LIMITS := $(ENGINE_TEST_BUILD)/command-limits
 TEST_ATTENTION_PLAN := $(ENGINE_TEST_BUILD)/paged-attention-plan
 TEST_ATTENTION_VARIANTS := $(ENGINE_TEST_BUILD)/attention-variants
@@ -287,6 +288,7 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_KERNEL_SELECTION) \
 	$(TEST_MODEL_EXECUTION_PLANS) \
 	$(TEST_DRAFT_VOCABULARY) \
+	$(TEST_SPLASH_ASM) \
 	$(TEST_COMMAND_LIMITS) \
 	$(TEST_MEMORY_TEST) \
 	$(TEST_KV_PAGE_CACHE_TEST) \
@@ -438,7 +440,8 @@ $(ENGINE_TEST_BUILD) $(ENGINE_SANITIZER_BUILD):
 $(TEST_WEIGHT_SOURCE): dev/tests/engine/weight_source_test.cpp runtime/model/WeightSource.cpp
 $(TEST_VERIFY_BUDGET): dev/tests/engine/verify_budget_test.cpp runtime/model/VerifyBudget.cpp \
 		runtime/model/StepCosts.cpp
-$(TEST_LOOKUP_PROPOSALS): dev/tests/engine/lookup_proposals_test.cpp runtime/model/LookupProposals.cpp
+$(TEST_LOOKUP_PROPOSALS): dev/tests/engine/lookup_proposals_test.cpp runtime/model/LookupProposals.cpp \
+		runtime/asm/lookup_arm64.s
 $(TEST_THINKING): dev/tests/engine/thinking_test.cpp
 $(TEST_EXPERT_CHUNK_LAYOUT): dev/tests/engine/expert_chunk_layout_test.cpp
 $(TEST_EXPERT_ROUTING): dev/tests/engine/expert_routing_test.cpp dev/benchmarks/ExpertRouting.hpp
@@ -498,6 +501,7 @@ $(TEST_KERNEL_SELECTION): dev/tests/engine/kernel_selection_test.cc \
 $(TEST_MODEL_EXECUTION_PLANS): dev/tests/engine/model_execution_plan_test.cpp \
 		$(ENGINE_LIBRARY)
 $(TEST_DRAFT_VOCABULARY): dev/tests/engine/draft_vocabulary_test.cpp $(ENGINE_LIBRARY)
+$(TEST_SPLASH_ASM): dev/tests/engine/splash_asm_test.cpp $(ENGINE_LIBRARY)
 $(TEST_TRELLIS_MOE): dev/tests/engine/trellis_moe_test.cpp $(ENGINE_LIBRARY) $(LIB)
 $(TEST_VISION_METAL_TEST): dev/tests/engine/vision_metal_test.cpp \
 		$(ENGINE_LIBRARY) $(LIB)
@@ -505,7 +509,7 @@ $(TEST_VISION_METAL_TEST): dev/tests/engine/vision_metal_test.cpp \
 $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_FAMILY_VALUES) $(TEST_VISION_PREPARATION) \
 		$(TEST_NATIVE_ARGUMENTS_TEST) $(TEST_ANE_FFN_STARTUP) $(TEST_MODEL_LOADING_TEST) $(TEST_OPERATOR_WORKSPACE) \
 		$(TEST_EXECUTION_PLANS) $(TEST_KERNEL_SELECTION) $(TEST_MODEL_EXECUTION_PLANS) $(TEST_DRAFT_VOCABULARY) \
-		$(TEST_TRELLIS_MOE) $(TEST_VISION_METAL_TEST): | $(ENGINE_TEST_BUILD)
+		$(TEST_SPLASH_ASM) $(TEST_TRELLIS_MOE) $(TEST_VISION_METAL_TEST): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) \
 		$(ENGINE_LINKFLAGS) -o $@
 $(TEST_COMMAND_LIMITS): dev/tests/engine/command_limits_test.cpp $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
@@ -852,6 +856,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_KERNEL_SELECTION) dev/tests/engine/kernel_selection_golden.txt
 	$(ENGINE_CPU_STEP) $(TEST_MODEL_EXECUTION_PLANS)
 	$(ENGINE_CPU_STEP) $(TEST_DRAFT_VOCABULARY)
+	$(ENGINE_CPU_STEP) $(TEST_SPLASH_ASM)
 	$(ENGINE_CPU_STEP) $(TEST_COMMAND_LIMITS)
 	$(ENGINE_CPU_STEP) $(TEST_MEMORY_TEST)
 	$(ENGINE_CPU_STEP) $(TEST_KV_PAGE_CACHE_TEST)
@@ -1070,22 +1075,24 @@ benchmark-backend: preflight $(TARGET) $(TEST_BACKEND_BENCHMARK) $(LIB)
 # sanitizer, or twice for a test that starts no thread, which runs under ASan
 # alone.
 $(TEST_SLOT_FILE) $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN): \
-		runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp dev/tests/engine/slot_file_test.cpp
+		runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp runtime/asm/simd_kernels_arm64.s \
+		dev/tests/engine/slot_file_test.cpp
 $(TEST_KV_SLOT_FORMAT) $(TEST_KV_SLOT_FORMAT_ASAN): \
 		runtime/ops/KvSlotFormat.cpp dev/tests/engine/kv_slot_format_test.cpp
 $(TEST_MOE_FORMATS) $(TEST_MOE_FORMATS_ASAN): \
 		runtime/ops/KernelSelection.cpp dev/tests/engine/moe_formats_test.cpp
 $(TEST_KV_PAGE_TIER_HOST) $(TEST_KV_PAGE_TIER_HOST_ASAN) $(TEST_KV_PAGE_TIER_HOST_TSAN): \
 		runtime/ops/KvSlotFormat.cpp runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp \
-		runtime/model/KvCopyRead.cpp dev/tests/engine/kv_page_tier_host_test.cpp
+		runtime/model/KvCopyRead.cpp runtime/asm/simd_kernels_arm64.s dev/tests/engine/kv_page_tier_host_test.cpp
 $(TEST_DISK_SPACE) $(TEST_DISK_SPACE_ASAN) $(TEST_DISK_SPACE_TSAN): \
 		runtime/engine/DiskSpace.cpp runtime/engine/CacheDirectory.cpp \
-		runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp dev/tests/engine/disk_space_test.cpp
+		runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp runtime/asm/simd_kernels_arm64.s \
+		dev/tests/engine/disk_space_test.cpp
 $(TEST_CACHE_DIRECTORY) $(TEST_CACHE_DIRECTORY_ASAN) $(TEST_CACHE_DIRECTORY_TSAN): \
 		runtime/engine/CacheDirectory.cpp dev/tests/engine/cache_directory_test.cpp
 $(TEST_SPARSE_ROW_STORE) $(TEST_SPARSE_ROW_STORE_ASAN) $(TEST_SPARSE_ROW_STORE_TSAN): \
 		runtime/model/SparseRowStore.cpp runtime/model/SsdReaders.cpp runtime/model/WeightSource.cpp \
-		dev/tests/engine/sparse_row_store_test.cpp
+		runtime/asm/ple_ngram_arm64.s dev/tests/engine/sparse_row_store_test.cpp
 $(TEST_SSD_READERS) $(TEST_SSD_READERS_ASAN) $(TEST_SSD_READERS_TSAN): \
 		runtime/model/SsdReaders.cpp dev/tests/engine/ssd_readers_test.cpp
 $(TEST_ELASTIC_KV_TEST) $(TEST_ELASTIC_KV_ASAN) $(TEST_ELASTIC_KV_TSAN): \
@@ -1094,20 +1101,20 @@ $(TEST_SLOT_RECYCLER) $(TEST_SLOT_RECYCLER_ASAN) $(TEST_SLOT_RECYCLER_TSAN): \
 		runtime/model/SlotRecycler.cpp dev/tests/engine/slot_recycler_test.cpp
 $(TEST_PERSISTENT_CACHE) $(TEST_PERSISTENT_CACHE_ASAN) $(TEST_PERSISTENT_CACHE_TSAN): \
 		$(CACHE_SOURCES) runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
-		dev/tests/engine/persistent_cache_test.cpp
+		runtime/asm/simd_kernels_arm64.s dev/tests/engine/persistent_cache_test.cpp
 $(TEST_ENGINE_CACHE_TEST) $(TEST_ENGINE_CACHE_ASAN) $(TEST_ENGINE_CACHE_TSAN): \
 		$(CACHE_SOURCES) runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
-		dev/tests/engine/engine_cache_test.cpp
+		runtime/asm/simd_kernels_arm64.s dev/tests/engine/engine_cache_test.cpp
 $(TEST_CACHE_PROPERTY) $(TEST_CACHE_PROPERTY_ASAN) $(TEST_CACHE_PROPERTY_TSAN): \
 		$(CACHE_SOURCES) runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
-		dev/tests/engine/cache_property_test.cpp
+		runtime/asm/simd_kernels_arm64.s dev/tests/engine/cache_property_test.cpp
 $(TEST_PROTOCOL_TEST) $(TEST_PROTOCOL_ASAN) $(TEST_PROTOCOL_TSAN): \
 		runtime/engine/Protocol.cpp dev/tests/engine/ProtocolPeer.cpp \
 		dev/tests/engine/protocol_test.cpp
 $(TEST_ENGINE_TEST) $(TEST_ENGINE_ASAN) $(TEST_ENGINE_TSAN): \
 		$(BACKEND_CONTROL_SOURCES) \
 		runtime/engine/MemoryGovernor.cpp \
-		runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
+		runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp runtime/asm/simd_kernels_arm64.s \
 		dev/benchmarks/PrefillWork.hpp \
 		dev/tests/engine/engine_requests_test.cpp dev/tests/engine/engine_checkpoints_test.cpp \
 		dev/tests/engine/engine_commands_test.cpp dev/tests/engine/engine_memory_test.cpp \

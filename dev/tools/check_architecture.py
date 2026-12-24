@@ -159,7 +159,7 @@ LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("ane", ("runtime/ane/",), ("metal", "shared")),
     ("metal", ("runtime/metal/",), ("kernels", "shared")),
     ("kernels", ("runtime/metal/kernels/", "runtime/metal/abi/"), ()),
-    ("shared", ("runtime/*",), ()),
+    ("shared", ("runtime/*", "runtime/asm/"), ()),
 )
 # The includes that cross a layer today, as (source, include): this list only
 # shrinks. An entry goes when the dependency goes, not only its include (an

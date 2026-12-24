@@ -219,9 +219,12 @@ BUILD_CONFIG_TOOL := dev/tools/build_config.py
 BUILD_RULES_DIGEST := $(shell shasum -a 256 Makefile $(BUILD_CONFIG_TOOL) \
 	| shasum -a 256 | cut -c1-16)
 shell-quote = '$(subst ','"'"',$(1))'
+ENGINE_ASMFLAGS := -arch arm64 -march=armv8.4-a+crc $(MACOS_TARGET_FLAG)
+ENGINE_SME2_ASMFLAGS := -arch arm64 -march=armv9.2-a+sme2 $(MACOS_TARGET_FLAG)
 CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
 	$(call shell-quote,$(CXX)) $(call shell-quote,$(ENGINE_CXXFLAGS)) \
-	$(call shell-quote,$(ENGINE_OBJCXXFLAGS)) $(call shell-quote,$(ENGINE_DEPFLAGS)) \
+	$(call shell-quote,$(ENGINE_OBJCXXFLAGS)) $(call shell-quote,$(ENGINE_ASMFLAGS)) \
+	$(call shell-quote,$(ENGINE_SME2_ASMFLAGS)) $(call shell-quote,$(ENGINE_DEPFLAGS)) \
 	$(call shell-quote,$(ENGINE_LINKFLAGS)) $(call shell-quote,$(AR)) \
 	| shasum -a 256 | cut -c1-16)
 METAL_CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
@@ -235,12 +238,14 @@ BUILD_ID_HEADER := $(ENGINE_BUILD)/BuildIdentity.hpp
 BUILD_ID_STAMP := $(ENGINE_BUILD)/build-identity.json
 PRODUCTION_ENGINE_INPUTS := $(sort $(shell find runtime -type f \
 	\( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' \
-		-o -name '*.hpp' -o -name '*.m' -o -name '*.mm' \) \
+		-o -name '*.hpp' -o -name '*.m' -o -name '*.mm' -o -name '*.s' \) \
 	-print))
 BUILD_ID_CONSTANT_ARGS = \
 	--constant 'runtime=qwen-hybrid-dflash8' \
 	--constant 'engine_cxxflags=$(ENGINE_CXXFLAGS)' \
 	--constant 'engine_objcxxflags=$(ENGINE_OBJCXXFLAGS)' \
+	--constant 'engine_asmflags=$(ENGINE_ASMFLAGS)' \
+	--constant 'engine_sme2_asmflags=$(ENGINE_SME2_ASMFLAGS)' \
 	--constant 'engine_linkflags=$(ENGINE_LINKFLAGS)' \
 	--constant 'production_metalflags=$(PROD_METALFLAGS)'
 ENGINE_MAIN_OBJECT := $(ENGINE_BUILD)/main.o
@@ -380,15 +385,27 @@ ENGINE_MM_SOURCES := \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm \
 	runtime/VideoFrames.mm
+ENGINE_ASM_SOURCES := \
+	runtime/asm/metal_encode_arm64.s \
+	runtime/asm/ring_sync_arm64.s \
+	runtime/asm/ple_ngram_arm64.s \
+	runtime/asm/lookup_arm64.s \
+	runtime/asm/simd_kernels_arm64.s
+ENGINE_SME2_ASM_SOURCES := \
+	runtime/asm/sme2_gemm_arm64.s
 ENGINE_OBJECTS := \
 	$(patsubst runtime/%.cpp,$(ENGINE_BUILD)/%.o,$(ENGINE_CPP_SOURCES)) \
 	$(patsubst runtime/%.mm,$(ENGINE_BUILD)/%.o,$(ENGINE_MM_SOURCES)) \
+	$(patsubst runtime/%.s,$(ENGINE_BUILD)/%.o,$(ENGINE_ASM_SOURCES)) \
+	$(patsubst runtime/%.s,$(ENGINE_BUILD)/%.o,$(ENGINE_SME2_ASM_SOURCES)) \
 	$(ENGINE_METAL_RUNTIME_OBJECT)
 PRODUCTION_CONFIG_TARGETS := $(ENGINE_OBJECTS) $(ENGINE_MAIN_OBJECT) \
 	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
 	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
 	$(ENGINE_LIBRARY) $(TARGET)
-ENGINE_DEPFILES := $(ENGINE_OBJECTS:.o=.d) $(ENGINE_MAIN_OBJECT:.o=.d) \
+ENGINE_DEPFILES := $(patsubst runtime/%.cpp,$(ENGINE_BUILD)/%.d,$(ENGINE_CPP_SOURCES)) \
+	$(patsubst runtime/%.mm,$(ENGINE_BUILD)/%.d,$(ENGINE_MM_SOURCES)) \
+	$(ENGINE_METAL_RUNTIME_OBJECT:.o=.d) $(ENGINE_MAIN_OBJECT:.o=.d) \
 	$(ENGINE_INSTRUMENTED_METAL_OBJECT:.o=.d) $(ENGINE_INSTRUMENTED_ANE_OBJECT:.o=.d) \
 	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT:.o=.d)
 
@@ -414,6 +431,14 @@ $(ENGINE_BUILD)/%.o: runtime/%.cpp
 $(ENGINE_BUILD)/%.o: runtime/%.mm
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_BUILD)/asm/sme2_gemm_arm64.o: runtime/asm/sme2_gemm_arm64.s
+	@mkdir -p $(dir $@)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_SME2_ASMFLAGS) -c $< -o $@
+
+$(ENGINE_BUILD)/%.o: runtime/%.s
+	@mkdir -p $(dir $@)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_ASMFLAGS) -c $< -o $@
 
 $(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm
 	@mkdir -p $(dir $@)

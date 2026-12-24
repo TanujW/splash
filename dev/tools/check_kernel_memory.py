@@ -149,7 +149,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup reads back the rows it wrote",
     ),
     (
-        "hyper_connection_combine_norm_loaded_*",
+        "hyper_connection_combine_norm_loaded_* hyper_connection_combine_norm_vec4_2048",
         "streams, weights",
         "a threadgroup has its row to itself",
     ),

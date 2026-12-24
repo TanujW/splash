@@ -237,6 +237,102 @@ inline void hyper_norm_stream_rows(device float *streams, device const float *no
 
 HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
 
+// Vectorized 128-bit float4 single-threadgroup-per-row Qwen4-35B-A3B (hidden=2048)
+// hyper-connection norm/combine: eliminates global coherent DRAM partials and
+// cross-threadgroup atomic split barriers across all 81 mixes per decode step.
+template <bool kCombines>
+inline void hyper_norm_vec4_2048(device float *streams, device const float *norm, device const float *inject,
+                                 device bfloat *normalized, device float *weights, device const bfloat *branch,
+                                 constant HyperConnectionParams &p, uint row, uint tid, uint lane, uint sg,
+                                 threadgroup float *scratch) {
+#pragma clang fp reassociate(off) contract(off)
+  constexpr uint kH = 2048u;
+  constexpr uint kHalf = kH / 2u;   // 256 threads * 4 floats = 1024 floats per pass -> 2 float4s per stream
+  if (row >= p.rows) return;
+  const uint width = kStreams * kH;
+  const uint off0 = tid * 4u;
+  const uint off1 = kHalf + off0;
+  device float *x = streams + ulong(row) * width;
+
+  float4 x0[kStreams], x1[kStreams];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    const uint base = s * kH;
+    x0[s] = *reinterpret_cast<device const float4 *>(x + base + off0);
+    x1[s] = *reinterpret_cast<device const float4 *>(x + base + off1);
+  }
+  if constexpr (kCombines) {
+    device const bfloat *br = branch + ulong(row) * kH;
+    const float4 b0 = float4(*reinterpret_cast<device const bfloat4 *>(br + off0));
+    const float4 b1 = float4(*reinterpret_cast<device const bfloat4 *>(br + off1));
+    float w[kStreams];
+#pragma unroll
+    for (uint s = 0; s < kStreams; ++s) w[s] = weights[row * kStreams + s];
+#pragma unroll
+    for (uint s = 0; s < kStreams; ++s) {
+      const uint base = s * kH;
+      x0[s] = x0[s] + b0 * float4(w[s]);
+      x1[s] = x1[s] + b1 * float4(w[s]);
+      *reinterpret_cast<device float4 *>(x + base + off0) = x0[s];
+      *reinterpret_cast<device float4 *>(x + base + off1) = x1[s];
+    }
+  }
+  float sums[kStreams];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    const float4 sq0 = x0[s] * x0[s];
+    const float4 sq1 = x1[s] * x1[s];
+    const float4 sq = sq0 + sq1;
+    sums[s] = (sq.x + sq.y) + (sq.z + sq.w);
+  }
+  reduce_streams(sums, kStreams, scratch, lane, sg);
+  float scale[kStreams];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / float(kH) + kRmsEpsilon);
+
+  float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  device bfloat *out = normalized + ulong(row) * width;
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    const uint base = s * kH;
+    const float4 n0 = *reinterpret_cast<device const float4 *>(norm + base + off0);
+    const float4 n1 = *reinterpret_cast<device const float4 *>(norm + base + off1);
+    const float4 v0 = (x0[s] * scale[s]) * n0;
+    const float4 v1 = (x1[s] * scale[s]) * n1;
+    *reinterpret_cast<device bfloat4 *>(out + base + off0) = bfloat4(v0);
+    *reinterpret_cast<device bfloat4 *>(out + base + off1) = bfloat4(v1);
+    if (p.inject) {
+#pragma unroll
+      for (uint j = 0; j < kStreams; ++j) {
+        const ulong ibase = ulong(j) * width + base;
+        const float4 w0 = *reinterpret_cast<device const float4 *>(inject + ibase + off0);
+        const float4 w1 = *reinterpret_cast<device const float4 *>(inject + ibase + off1);
+        const float4 p0 = (w0 * v0) + (w1 * v1);
+        dots[j] += (p0.x + p0.y) + (p0.z + p0.w);
+      }
+    }
+  }
+  if (!p.inject) return;
+  reduce_streams(dots, kStreams, scratch, lane, sg);
+  if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / float(kStreams));
+}
+
+kernel void hyper_connection_norm_vec4_2048(
+    HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  hyper_norm_vec4_2048<false>(streams, norm, inject, normalized, weights, branch, p, row, tid, lane, sg, scratch);
+}
+
+kernel void hyper_connection_combine_norm_vec4_2048(
+    HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  hyper_norm_vec4_2048<true>(streams, norm, inject, normalized, weights, branch, p, row, tid, lane, sg, scratch);
+}
+
 #undef HYPER_NORM_KERNELS
 #undef HYPER_NORM_KERNEL_PAIR
 #undef HYPER_NORM_STREAMS_KERNEL

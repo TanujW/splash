@@ -1,6 +1,7 @@
 #include "model/SparseRowStore.hpp"
 #include "model/WeightSource.hpp"
 #include "AwakeClock.hpp"
+#include "asm/SplashAsm.h"
 
 #include <algorithm>
 #include <array>
@@ -286,7 +287,7 @@ struct SparseRowStore::Impl {
       ++evictions;
     }
     ids[slot] = id;
-    std::memcpy(slotRow(slot), bytes, table.rowBytes);
+    splash_asm_copy_bytes_neon(slotRow(slot), bytes, table.rowBytes);
     uint64_t b = bucketOf(id);
     while (buckets[b]) b = (b + 1) & bucketMask;
     buckets[b] = slot + 1;
@@ -443,7 +444,7 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
         s.missing.push_back(u);
         continue;
       }
-      std::memcpy(rows.data() + uint64_t{u} * rowBytes, s.slotRow(slot), rowBytes);
+      splash_asm_copy_bytes_neon(rows.data() + uint64_t{u} * rowBytes, s.slotRow(slot), rowBytes);
       s.touch(slot);
     }
   }

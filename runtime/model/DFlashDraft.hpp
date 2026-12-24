@@ -279,8 +279,8 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &file
 // wider one, the narrowest first. The head writes their logits so
 // (DFlashDraft::addHead) and the selection reads them (addSelection).
 struct DFlashDraftStep final {
-  // A draft's vocabularies: the narrower subset, the subset and the whole.
-  static constexpr uint32_t kVocabularies = 3;
+  // A draft's vocabularies: hot subset, narrower subset, subset, and whole.
+  static constexpr uint32_t kVocabularies = 4;
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
   std::array<uint8_t, ExecutionLimits::maximumBatchWidth> order{};

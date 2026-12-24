@@ -1,6 +1,7 @@
 #include "model/Qwen4Steps.hpp"
 
 #include "Checked.hpp"
+#include "asm/SplashAsm.h"
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/NgramEmbedding.h"
 #include "model/Qwen4Exp.hpp"
@@ -493,27 +494,24 @@ void qwen4PleRows(const Qwen4ExpWeights &weights, uint64_t position, std::span<c
                   std::span<const uint32_t> history, uint32_t *out) {
   const Qwen4ExpLayout &layout = weights.layout;
   const Qwen4PleHash &hash = weights.pleHash;
-  const uint32_t eos = layout.pleEosToken;
   if (history.size() < position) throw std::logic_error("Qwen4 PLE history is shorter than its position");
-  const auto token = [&](uint64_t at) { return at >= position ? tokens[at - position] : history[at]; };
-  for (uint32_t row = 0; row < tokens.size(); ++row) {
-    std::array<uint64_t, NGRAM_EMBEDDING_MAXIMUM_NGRAM> context{tokens[row]};
-    bool cut = false;
-    // The sequence's start cuts the window as an EOS does.
-    for (uint32_t back = 1; back < layout.pleNgram; ++back) {
-      cut = cut || position + row < back || token(position + row - back) == eos;
-      context[back] = cut ? eos : token(position + row - back);
-    }
-    uint32_t *rowHeads = out + uint64_t{row} * layout.pleHeads();
-    for (uint32_t gram = 2; gram <= layout.pleNgram; ++gram) {
-      uint64_t mixed = context[0] * hash.multipliers[0];
-      for (uint32_t j = 1; j < gram; ++j) mixed ^= context[j] * hash.multipliers[j];
-      for (uint32_t g = 0; g < layout.pleHeadsPerNgram; ++g) {
-        const uint32_t head = (gram - 2) * layout.pleHeadsPerNgram + g;
-        rowHeads[head] = static_cast<uint32_t>(mixed % hash.headVocabularies[head] + hash.headOffsets[head]);
-      }
-    }
-  }
+  static_assert(NGRAM_EMBEDDING_MAXIMUM_NGRAM == 3u,
+                "splash_asm_qwen4_ple_rows handles 2-gram and 3-gram PLE hashes");
+  if (tokens.empty()) return;
+  const SplashPleHashArgs args{
+      .tokens = tokens.data(),
+      .history = history.data(),
+      .multipliers = hash.multipliers.data(),
+      .vocabs = hash.headVocabularies.data(),
+      .offsets = hash.headOffsets.data(),
+      .out = out,
+      .position = position,
+      .token_count = static_cast<uint32_t>(tokens.size()),
+      .eos = layout.pleEosToken,
+      .heads_per_ngram = layout.pleHeadsPerNgram,
+      .ngram = layout.pleNgram,
+  };
+  splash_asm_qwen4_ple_rows(&args);
 }
 
 // The command that reads the staged rows continues past the stage's host

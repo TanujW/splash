@@ -3,6 +3,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -12,6 +13,14 @@ namespace splash::ops {
 namespace {
 
 constexpr uint32_t kThreads = HYPER_CONNECTION_ROW_THREADS;
+
+bool useHyperVec4() noexcept {
+  static const bool enabled = [] {
+    const char *env = std::getenv("SPLASH_HYPER_VEC4");
+    return !env || env[0] != '0';
+  }();
+  return enabled;
+}
 
 void requireShape(HyperShape shape) {
   if (!shape.hidden || !shape.streams || shape.streams > HYPER_CONNECTION_MAXIMUM_STREAMS)
@@ -82,6 +91,13 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
                                            std::move(normalized),
                                            injects || combines ? weights : norm.buffer,
                                            combines ? branch : norm.buffer};
+  // Fast coalesced float4 zero-atomic path for Qwen4-35B-A3B (hidden=2048)
+  // multi-row decode and prefill: 1 threadgroup per row, zero global atomics.
+  if (useHyperVec4() && shape.hidden == 2048u && rows >= 4u) {
+    graph.add(combines ? "hyper_connection_combine_norm_vec4_2048" : "hyper_connection_norm_vec4_2048",
+              std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1}, {kThreads, 1, 1});
+    return;
+  }
   // Decode's few rows run a threadgroup per stream of groupRows rows, the
   // rest one per row (kernels/shared/hyper_connection.metal).
   if (rows > HYPER_CONNECTION_NORM_STREAM_ROWS) {

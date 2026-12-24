@@ -3,12 +3,14 @@
 #include "CommandWatchdog.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
+#include "asm/SplashAsm.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
@@ -20,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -240,7 +243,7 @@ NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSU
 // `value`, which ends the GPU's spin through the step of that value
 // (host_step_wait).
 void release(id<MTLBuffer> releases, uint32_t value) noexcept {
-    static_cast<std::atomic<uint32_t> *>(releases.contents)->store(value, std::memory_order_release);
+    splash_asm_release_u32(static_cast<volatile uint32_t *>(releases.contents), value);
 }
 
 double awakeSeconds() noexcept {
@@ -1290,6 +1293,8 @@ struct MetalBackend::Impl {
                 reach(*view->allocation, view->offsetBytes, view->lengthBytes);
         }
 
+        void setImps(const SplashMetalImpTable *imps) noexcept { imps_ = imps; }
+
     private:
         // A view a reach names whose allocation is a table.
         struct ReachedTable {
@@ -1334,16 +1339,26 @@ struct MetalBackend::Impl {
                 declared = current_;
                 pending_.push_back(allocation->buffer);
             }
-            if (!pending_.empty())
-                [encoder_ useResources:pending_.data()
-                                 count:pending_.size()
-                                 usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead];
+            if (!pending_.empty()) {
+                const uint64_t usage =
+                    writes ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+                if (imps_ && imps_->imp_use_resources) {
+                    splash_asm_use_resources((__bridge void *)encoder_, imps_,
+                                             reinterpret_cast<const void *const *>(pending_.data()),
+                                             pending_.size(), usage);
+                } else {
+                    [encoder_ useResources:pending_.data()
+                                     count:pending_.size()
+                                     usage:static_cast<MTLResourceUsage>(usage)];
+                }
+            }
         }
 
         EncoderStamps &stamps_;
         uint64_t current_ = 0;
         std::span<const PreparedTable> tables_;
         __unsafe_unretained id<MTLComputeCommandEncoder> encoder_ = nil;
+        const SplashMetalImpTable *imps_ = nullptr;
         // A deque, so a Reach stays where reach() holds it while the reaches
         // it follows are resolved.
         std::deque<Reach> reaches_;
@@ -1351,6 +1366,44 @@ struct MetalBackend::Impl {
     };
 
     EncoderStamps encoderStamps;
+    Class cachedEncoderClass = Nil;
+    SplashMetalImpTable encoderImps{};
+    bool asmEncodeEnabled = [] {
+        const char *env = std::getenv("SPLASH_ASM_ENCODE");
+        return !env || env[0] != '0';
+    }();
+    std::vector<SplashAsmDispatch> asmDispatches;
+    std::vector<const void *> asmBuffers;
+    std::vector<uint64_t> asmOffsets;
+    std::vector<SplashAsmBytesBinding> asmBytes;
+
+    const SplashMetalImpTable *resolveEncoderImps(id<MTLComputeCommandEncoder> encoder) noexcept {
+        Class cls = object_getClass(encoder);
+        if (cls != cachedEncoderClass) {
+            const auto lookup = [&](SEL sel) -> void * {
+                return reinterpret_cast<void *>(class_getMethodImplementation(cls, sel));
+            };
+            SEL sPipe = @selector(setComputePipelineState:);
+            SEL sBufs = @selector(setBuffers:offsets:withRange:);
+            SEL sBytes = @selector(setBytes:length:atIndex:);
+            SEL sDisp = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
+            SEL sInd = @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:);
+            SEL sUse = @selector(useResources:count:usage:);
+            SEL sIcb = @selector(executeCommandsInBuffer:withRange:);
+            encoderImps = SplashMetalImpTable{
+                lookup(sPipe),  reinterpret_cast<void *>(sPipe),
+                lookup(sBufs),  reinterpret_cast<void *>(sBufs),
+                lookup(sBytes), reinterpret_cast<void *>(sBytes),
+                lookup(sDisp),  reinterpret_cast<void *>(sDisp),
+                lookup(sInd),   reinterpret_cast<void *>(sInd),
+                lookup(sUse),   reinterpret_cast<void *>(sUse),
+                lookup(sIcb),   reinterpret_cast<void *>(sIcb),
+                {nullptr, nullptr},
+            };
+            cachedEncoderClass = cls;
+        }
+        return &encoderImps;
+    }
 
     std::function<void()> operationGuard;
 
@@ -2195,17 +2248,97 @@ struct MetalBackend::Impl {
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
                     EncoderResidency encoderResidency(encoderStamps, tables);
-                    for (size_t index = 0; index < dispatches.size(); ++index) {
+                    for (size_t index = 0; index < dispatches.size();) {
                         encodeSteps(index);
-                        const PreparedDispatch &item = dispatches[index];
-                        const ComputeDispatch &dispatch = *item.source;
                         if (!encoder) {
                             encoder = [command computeCommandEncoder];
                             if (!encoder) {
                                 failEncoding("unable to create Metal compute encoder");
                             }
                             encoderResidency.begin(encoder);
+                            if (asmEncodeEnabled) encoderResidency.setImps(resolveEncoderImps(encoder));
                         }
+                        if (asmEncodeEnabled) {
+                            // Find maximal contiguous dispatch run [index, runEnd) with no
+                            // intervening event step or host-step join boundary.
+                            size_t runEnd = dispatches.size();
+                            if (joinAt && joinAt > index && joinAt < runEnd) runEnd = joinAt;
+                            if (step != events.end() && step->before > index && step->before < runEnd)
+                                runEnd = step->before;
+                            const size_t runLen = runEnd - index;
+                            size_t totalBytes = 0;
+                            for (size_t i = index; i < runEnd; ++i)
+                                totalBytes += dispatches[i].source->bytes.size();
+                            asmDispatches.resize(runLen);
+                            asmBuffers.resize(runLen * kBufferArgumentEntries);
+                            asmOffsets.resize(runLen * kBufferArgumentEntries);
+                            asmBytes.resize(totalBytes);
+                            size_t bytesCursor = 0;
+                            for (size_t k = 0; k < runLen; ++k) {
+                                const PreparedDispatch &item = dispatches[index + k];
+                                const ComputeDispatch &dispatch = *item.source;
+                                const void **rowBufs = asmBuffers.data() + k * kBufferArgumentEntries;
+                                uint64_t *rowOffs = asmOffsets.data() + k * kBufferArgumentEntries;
+                                for (const BufferBinding &binding : dispatch.buffers) {
+                                    const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
+                                    rowBufs[binding.index] = (__bridge const void *)buffer.allocation->buffer;
+                                    rowOffs[binding.index] = buffer.offsetBytes;
+                                    encoderResidency.reach(*buffer.allocation, buffer.offsetBytes, buffer.lengthBytes);
+                                }
+                                SplashAsmBytesBinding *rowBytes =
+                                    dispatch.bytes.empty() ? nullptr : (asmBytes.data() + bytesCursor);
+                                for (const BytesBinding &binding : dispatch.bytes) {
+                                    asmBytes[bytesCursor++] = SplashAsmBytesBinding{
+                                        binding.data, static_cast<uint64_t>(binding.sizeBytes),
+                                        static_cast<uint32_t>(binding.index), 0u};
+                                }
+                                const void *tableAddrs = nullptr;
+                                uint32_t tableBytes = 0;
+                                uint32_t tableIndex = 0;
+                                if (item.table != PreparedDispatch::kNoTable) {
+                                    encoderResidency.listed(item.table, dispatch.addresses.writes);
+                                    const PreparedTable &table = tables[item.table];
+                                    tableAddrs = table.addresses.data();
+                                    tableBytes = static_cast<uint32_t>(table.addresses.size() * sizeof(uint64_t));
+                                    tableIndex = static_cast<uint32_t>(dispatch.addresses.index);
+                                }
+                                void *indBuf = nullptr;
+                                uint64_t indOff = 0;
+                                const IndirectGrid &grid = dispatch.indirectThreadgroups;
+                                if (grid.buffer) {
+                                    const MetalBuffer::Impl &arguments = *grid.buffer.impl_;
+                                    indBuf = (__bridge void *)arguments.allocation->buffer;
+                                    indOff = static_cast<uint64_t>(arguments.offsetBytes + grid.offsetBytes);
+                                }
+                                asmDispatches[k] = SplashAsmDispatch{
+                                    (__bridge void *)item.pipeline,
+                                    rowBufs,
+                                    rowOffs,
+                                    rowBytes,
+                                    indBuf,
+                                    indOff,
+                                    {static_cast<uint64_t>(item.groups.width),
+                                     static_cast<uint64_t>(item.groups.height),
+                                     static_cast<uint64_t>(item.groups.depth)},
+                                    {static_cast<uint64_t>(item.threads.width),
+                                     static_cast<uint64_t>(item.threads.height),
+                                     static_cast<uint64_t>(item.threads.depth)},
+                                    static_cast<uint32_t>(item.bufferIndices),
+                                    static_cast<uint32_t>(dispatch.bytes.size()),
+                                    tableAddrs,
+                                    tableBytes,
+                                    tableIndex,
+                                    0u,
+                                    0u,
+                                };
+                            }
+                            splash_asm_encode_dispatches((__bridge void *)encoder, resolveEncoderImps(encoder),
+                                                         asmDispatches.data(), runLen);
+                            index = runEnd;
+                            continue;
+                        }
+                        const PreparedDispatch &item = dispatches[index];
+                        const ComputeDispatch &dispatch = *item.source;
                         [encoder setComputePipelineState:item.pipeline];
                         for (const BufferBinding &binding : dispatch.buffers) {
                             const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
@@ -2248,6 +2381,7 @@ struct MetalBackend::Impl {
                             [encoder dispatchThreadgroups:item.groups
                                      threadsPerThreadgroup:item.threads];
                         }
+                        ++index;
                     }
                     encodeSteps(dispatches.size());
                     if (encoder) [encoder endEncoding];

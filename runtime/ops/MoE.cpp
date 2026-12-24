@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -156,6 +157,22 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
   return formats;
 }
 
+// Whether Qwen4-35B-A3B in-SRAM fused MoE decode kernel (moe_qwen4_sram.metal)
+// applies: keeps the entire 512-wide SwiGLU intermediate inside threadgroup SRAM,
+// eliminating coherent DRAM intermediates and cross-threadgroup atomic polling.
+bool useQwen4SramMoE(const MoePlan &plan, const BlockMoeWeights &weights, uint32_t range) noexcept {
+  static const bool enabled = [] {
+    const char *env = std::getenv("SPLASH_MOE_SRAM");
+    return !env || env[0] != '0';
+  }();
+  if (!enabled || range != MOE_TILES_ALL) return false;
+  const MoeShape shape = plan.shape();
+  return shape.expertIntermediateSize == 512u && shape.sharedSlices == 1u &&
+         !shape.gateSoftcap && !shape.upSoftcap && !weights.stream &&
+         !weights.gate.routed.isTrellis() && !plan.configuration().int8Passes &&
+         plan.rows() <= 16u;
+}
+
 // The expert passes over the grouped tiles `range` names (MOE_TILES_*), each
 // on the grid of those live tiles that the grouping wrote (MoeTileCount),
 // within the column tiles of `group` and maximumTiles(), the routed experts in
@@ -212,6 +229,23 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::array<uint32_t, 4> gateUpFormats =
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
+  // Qwen4-35B-A3B in-SRAM fused MoE micro-megakernel: 1 threadgroup (128 threads)
+  // per active expert tile; zero coherent DRAM intermediate, zero atomic spin-polling.
+  if (useQwen4SramMoE(plan, weights, range)) {
+    graph.add(mixed ? "moe_expert_gguf_qwen4_sram_mixed" : "moe_expert_gguf_qwen4_sram",
+              {plan.readsInPlace() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
+               gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
+               up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
+               slots, weights.expertScales, scratch.groupedRoutes,
+               down.shared.plane0, down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput},
+              MoeGgufChainedParams{gateUpParams, downParams, 0u},
+              {1u, tiles, 1u}, gateUpGrid, {128u, 1u, 1u});
+    graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
+                      {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]},
+                      {MOE_CONSTANT_DOWN_FORMAT0, downFormats[0]}, {MOE_CONSTANT_DOWN_FORMAT1, downFormats[1]}});
+    graph.addresses(weights.chunks.planes());
+    return;
+  }
   // The chained passes: their grid the gate/up and down column tiles of every live tile, their counters past the
   // tile count, which the grouping zeroed where it chains (groupParams), their formats the gate/up pass's then the
   // down pass's.
@@ -311,6 +345,13 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
   if (trellis) {
     group.gate_up_columns = 2 * shape.expertIntermediateSize / TRELLIS_OUTPUT_BLOCK;
     group.down_columns = shape.hiddenSize / TRELLIS_OUTPUT_BLOCK;
+  }
+  // Qwen4-35B-A3B in-SRAM fused MoE launches 1 threadgroup per active expert
+  // tile via gate_up_grid = {1, live, 1} with zero chained atomic counters.
+  if (useQwen4SramMoE(plan, weights, MOE_TILES_ALL)) {
+    group.gate_up_columns = 1u;
+    group.down_columns = 0u;
+    group.chained = 0u;
   }
   return group;
 }

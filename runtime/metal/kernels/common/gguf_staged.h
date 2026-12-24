@@ -104,3 +104,6 @@ template <class T, class S> inline device const T *input_cast(device const S *ro
 template <class T, class S> inline device coherent(device) const T *input_cast(device coherent(device) const S *rows) {
   return reinterpret_cast<device coherent(device) const T *>(rows);
 }
+template <class T, class S> inline threadgroup const T *input_cast(threadgroup const S *rows) {
+  return reinterpret_cast<threadgroup const T *>(rows);
+}

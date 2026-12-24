@@ -1,4 +1,5 @@
 #include "model/LookupProposals.hpp"
+#include "asm/SplashAsm.h"
 
 #include <algorithm>
 #include <bit>
@@ -22,27 +23,17 @@ LookupIndex::LookupIndex() : nodes_(1), table_(kInitialSlots) {}
 // of the key at the child's latest end, including on a hash collision.
 size_t LookupIndex::locate(uint32_t parent, uint32_t pos) const noexcept {
   static_assert(kMinimumMatch == 3);
-  const auto depth = nodes_[parent].depth;
-  const uint32_t token = tokens_[pos - depth];
-  uint64_t key = (uint64_t{parent} << 32) | token;
-  if (!parent) {
-    key ^= uint64_t{tokens_[pos - 1]} * 0xbf58476d1ce4e5b9ULL;
-    key ^= uint64_t{tokens_[pos - 2]} * 0x94d049bb133111ebULL;
-  }
-  key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
-  const size_t mask = table_.size() - 1;
-  for (size_t at = (key ^ (key >> 31)) & mask;; at = (at + 1) & mask) {
-    const Edge e = table_[at];
-    if (!e.child)
-      return at;
-    if (e.parent != parent)
-      continue;
-    const uint32_t prev = latest(e.child);
-    if (tokens_[prev - depth] == token &&
-        (parent || (tokens_[prev - 1] == tokens_[pos - 1] && tokens_[prev - 2] == tokens_[pos - 2])))
-      return at;
-  }
+  static_assert(sizeof(Node) == sizeof(SplashLookupNode));
+  static_assert(sizeof(Edge) == sizeof(SplashLookupEdge));
+  static_assert(offsetof(Node, depth) == offsetof(SplashLookupNode, depth));
+  static_assert(offsetof(Node, end) == offsetof(SplashLookupNode, end));
+  static_assert(offsetof(Edge, parent) == offsetof(SplashLookupEdge, parent));
+  static_assert(offsetof(Edge, child) == offsetof(SplashLookupEdge, child));
+  return static_cast<size_t>(splash_asm_lookup_locate(
+      tokens_.data(),
+      reinterpret_cast<const SplashLookupNode *>(nodes_.data()),
+      reinterpret_cast<const SplashLookupEdge *>(table_.data()),
+      table_.size() - 1, parent, pos));
 }
 
 void LookupIndex::grow() {
@@ -81,8 +72,7 @@ void LookupIndex::extend(uint32_t pos) {
     const uint32_t old = latest(child);
     const uint32_t depth = child & kLeaf ? std::min(kLongestMatch, old + 1) : nodes_[child].depth;
     uint32_t common = parent ? node.depth + 1 : kMinimumMatch;
-    while (common < depth && tokens_[pos - common] == tokens_[old - common])
-      ++common;
+    common = splash_asm_match_suffix_neon(tokens_.data(), pos, old, common, depth);
     // The latest end under this edge wins a tie anywhere along it.
     // Descending further can only improve the match.
     match_ = {common, old};

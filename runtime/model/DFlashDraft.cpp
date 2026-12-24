@@ -2,11 +2,13 @@
 #include "Checked.hpp"
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/QuantFormat.h"
 #include "ops/Embedding.hpp"
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -163,7 +165,23 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
   // subset adds are a part of it (above), and the rows the whole vocabulary
   // adds are fewer where the subset holds more than half of the vocabulary,
   // as a Qwen draft's does (99,712 rows past its 148,608).
-  for (const ops::DraftVocabulary tokens : {narrowSubset, subset, whole}) {
+  // Optional hot tier (default 32,768 leading tokens, ~2.9x smaller than 95,744)
+  // for English/code decoding; falls back seamlessly to narrowSubset -> subset -> whole,
+  // preserving 100% lossless target verification. Override with SPLASH_HOT_DRAFT_VOCAB=0 to disable.
+  std::vector<ops::DraftVocabulary> tiers;
+  if (narrowSubset != whole && narrowSubset.leading >= 65'536u) {
+    uint32_t hotLeading = 32'768u;
+    if (const char *env = std::getenv("SPLASH_HOT_DRAFT_VOCAB")) {
+      const unsigned long parsed = std::strtoul(env, nullptr, 10);
+      hotLeading = static_cast<uint32_t>(parsed) & ~(QUANT_TILE_ROWS - 1u);
+    }
+    if (hotLeading >= 4'096u && hotLeading < narrowSubset.leading)
+      tiers.push_back({hotLeading, narrowSubset.trailing});
+  }
+  tiers.push_back(narrowSubset);
+  tiers.push_back(subset);
+  tiers.push_back(whole);
+  for (const ops::DraftVocabulary tokens : tiers) {
     if (tokens == whole && vocabularies_.empty()) continue;
     const std::array<ops::Projection::RowRange, 2> added =
         vocabularies_.empty() ? tokens.rows(head.outputSize) : tokens.rowsPast(vocabularies_.back().tokens);
