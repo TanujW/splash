@@ -261,7 +261,7 @@ inline void hyper_norm_vec4_2048(device float *streams, device const float *norm
     x0[s] = *reinterpret_cast<device const float4 *>(x + base + off0);
     x1[s] = *reinterpret_cast<device const float4 *>(x + base + off1);
   }
-  if constexpr (kCombines) {
+  if (kCombines) {
     device const bfloat *br = branch + ulong(row) * kH;
     const float4 b0 = float4(*reinterpret_cast<device const bfloat4 *>(br + off0));
     const float4 b1 = float4(*reinterpret_cast<device const bfloat4 *>(br + off1));

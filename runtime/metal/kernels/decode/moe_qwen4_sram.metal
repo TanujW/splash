@@ -27,7 +27,7 @@ using namespace metal;
 namespace {
 
 constant constexpr uint kSramThreads = 128u;      // 4 simdgroups per active expert tile
-constant constexpr uint kSramChunkRows = 4u;      // 4 x 512 x 2B = 4 KiB on-chip SRAM
+constant constexpr ushort kSramChunkRows = 4;     // 4 x 512 x 2B = 4 KiB on-chip SRAM
 constant constexpr uint kSramMaxInter = 512u;     // Qwen4-35B-A3B expertIntermediateSize
 
 constant uint kSramFormat0 [[function_constant(MOE_CONSTANT_FORMAT0)]];
@@ -74,7 +74,8 @@ inline void moe_qwen4_sram_body(device const bfloat *input, device const MoeTile
                                 device const uint *slots, device const float *expert_scales,
                                 device const uint *grouped_routes, device uchar *dsw0, device uchar *dsw1,
                                 device uchar *dsmeta, device bfloat *output, constant MoeGgufChainedParams &p,
-                                constant ulong *chunks, uint2 group, uint tid) {
+                                constant ulong *chunks, uint2 group, uint tid, threadgroup bfloat *tg_inter,
+                                threadgroup half2 *tl_gu, threadgroup half2 *tl_down) {
   const uint t = moe_first_tile(tile_count, p.gate_up.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.gate_up.tiles)) return;
 
@@ -95,11 +96,8 @@ inline void moe_qwen4_sram_body(device const bfloat *input, device const MoeTile
   const float u_scale = moe_expert_scale(expert_scales, tile.expert, p.gate_up.experts, 1);
   const float d_scale = moe_expert_scale(expert_scales, tile.expert, p.down.experts, 2);
 
-  // Total threadgroup memory: 4 KiB (inter) + 2..3 KiB (pair tables) <= 7 KiB.
-  alignas(16) threadgroup bfloat tg_inter[kSramChunkRows][kSramMaxInter];
-  threadgroup half2 tl_gate[kQuantPairTableEntries];
-  threadgroup half2 tl_up[Tables == 2 ? kQuantPairTableEntries : 1];
-  threadgroup half2 tl_down[kQuantPairTableEntries];
+  threadgroup half2 *tl_gate = tl_gu;
+  threadgroup half2 *up_table = Tables == 2 ? (tl_gu + kQuantPairTableEntries) : tl_gu;
 
   // Fill codebook pair tables once per expert tile across all 128 threads.
   bool any_table = false;
@@ -107,17 +105,15 @@ inline void moe_qwen4_sram_body(device const bfloat *input, device const MoeTile
   SramDownFormats down_formats;
   gu_formats(gs.format, [&](auto f) { any_table |= quant_pair_entries<decltype(f)>(tl_gate, tid, kSramThreads); });
   if constexpr (Tables == 2) {
-    gu_formats(us.format, [&](auto f) { any_table |= quant_pair_entries<decltype(f)>(tl_up, tid, kSramThreads); });
+    gu_formats(us.format, [&](auto f) { any_table |= quant_pair_entries<decltype(f)>(up_table, tid, kSramThreads); });
   }
   down_formats(ds.format, [&](auto f) { any_table |= quant_pair_entries<decltype(f)>(tl_down, tid, kSramThreads); });
   if (any_table) threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  threadgroup half2 *up_table = Tables == 2 ? tl_up : tl_gate;
-
   // Process the expert tile's live rows in chunks of kSramChunkRows (4 rows).
   // >90% of Qwen4-35B-A3B routed expert tiles complete in a single pass.
   for (uint row0 = 0; row0 < tile.rows; row0 += kSramChunkRows) {
-    const uint live = min(kSramChunkRows, tile.rows - row0);
+    const uint live = min(uint(kSramChunkRows), tile.rows - row0);
     SramRowPtrs in_ptrs;
 #pragma unroll
     for (uint r = 0; r < kSramChunkRows; ++r) {
@@ -137,7 +133,7 @@ inline void moe_qwen4_sram_body(device const bfloat *input, device const MoeTile
         if (r >= live) break;
         const float gv = float(bfloat(g_sums[r] * g_scale));
         const float uv = float(bfloat(u_sums[r] * u_scale));
-        tg_inter[r][col] = bfloat(uv * splash_silu(gv));
+        tg_inter[r * kSramMaxInter + col] = bfloat(uv * splash_silu(gv));
       }
     }
 
@@ -146,7 +142,7 @@ inline void moe_qwen4_sram_body(device const bfloat *input, device const MoeTile
 
     // Phase 2: Down projection reading directly out of threadgroup SRAM.
     // Capture tg_base by value (avoids thread-memory lambda frame under shader validation).
-    threadgroup const bfloat *tg_base = &tg_inter[0][0];
+    threadgroup const bfloat *tg_base = tg_inter;
     for (uint col = tid; col < N; col += kSramThreads) {
       float d_sums[kSramChunkRows];
       sram_column_dot(down_formats,
@@ -176,8 +172,13 @@ kernel void moe_expert_qwen4_sram(
     device bfloat *output [[buffer(15)]], constant MoeGgufChainedParams &p [[buffer(16)]],
     constant ulong *chunks [[buffer(17)]], uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+  // Total threadgroup memory: 4 KiB (inter) + 2..3 KiB (pair tables) <= 7 KiB.
+  alignas(16) threadgroup bfloat tg_inter[kSramChunkRows * kSramMaxInter];
+  threadgroup half2 tl_gu[Tables * kQuantPairTableEntries];
+  threadgroup half2 tl_down[kQuantPairTableEntries];
   moe_qwen4_sram_body<Tables, Shared>(input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, slots,
-                                      expert_scales, grouped_routes, dsw0, dsw1, dsmeta, output, p, chunks, group, tid);
+                                      expert_scales, grouped_routes, dsw0, dsw1, dsmeta, output, p, chunks, group, tid,
+                                      tg_inter, tl_gu, tl_down);
 }
 
 using MoeExpertQwen4SramKernel = void(device const bfloat *, device const MoeTileDescriptor *, device const uint *,
